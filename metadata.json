@@ -1,0 +1,6 @@
+{
+  "name": "Kontrol Sekolah",
+  "description": "Aplikasi web monitoring kehadiran siswa, guru, dan kelas secara realtime untuk multi-sekolah dengan notifikasi WhatsApp.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
