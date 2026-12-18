@@ -14,12 +14,43 @@ CREATE TABLE IF NOT EXISTS public.schools (
   zona_waktu TEXT NOT NULL DEFAULT 'WIB' CHECK (zona_waktu IN ('WIB', 'WITA', 'WIT')),
   batas_jam_terlambat TIME NOT NULL DEFAULT '07:15:00',
   jam_pulang TIME NOT NULL DEFAULT '14:00:00',
+  wa_mode TEXT NOT NULL DEFAULT 'MANUAL' CHECK (wa_mode IN ('MANUAL', 'OTOMATIS')),
+  wa_notif_datang BOOLEAN NOT NULL DEFAULT true,
+  wa_notif_terlambat BOOLEAN NOT NULL DEFAULT true,
+  wa_notif_pulang BOOLEAN NOT NULL DEFAULT true,
   aktif BOOLEAN NOT NULL DEFAULT true,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 2. Tabel Profil Pengguna (terhubung ke auth.users)
+-- Migrasi aman jika tabel schools sudah dibuat sebelumnya
+ALTER TABLE public.schools
+  ADD COLUMN IF NOT EXISTS wa_mode TEXT NOT NULL DEFAULT 'MANUAL',
+  ADD COLUMN IF NOT EXISTS wa_notif_datang BOOLEAN NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS wa_notif_terlambat BOOLEAN NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS wa_notif_pulang BOOLEAN NOT NULL DEFAULT true;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'schools_wa_mode_check'
+      AND conrelid = 'public.schools'::regclass
+  ) THEN
+    ALTER TABLE public.schools
+      ADD CONSTRAINT schools_wa_mode_check CHECK (wa_mode IN ('MANUAL', 'OTOMATIS'));
+  END IF;
+END
+$$;
+
+-- 2. Tabel Rahasia Sekolah (Token Fonnte per sekolah - hanya dibaca server via service_role)
+CREATE TABLE IF NOT EXISTS public.school_secrets (
+  school_id UUID PRIMARY KEY REFERENCES public.schools(id) ON DELETE CASCADE,
+  fonnte_token TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 3. Tabel Profil Pengguna (terhubung ke auth.users)
 -- NIP disimpan sebagai TEXT agar nol di depan tidak hilang.
 CREATE TABLE IF NOT EXISTS public.profiles (
   id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -37,7 +68,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   )
 );
 
--- 3. Tabel Kelas
+-- 4. Tabel Kelas
 CREATE TABLE IF NOT EXISTS public.classes (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   school_id UUID NOT NULL REFERENCES public.schools(id) ON DELETE CASCADE,
@@ -48,7 +79,7 @@ CREATE TABLE IF NOT EXISTS public.classes (
   UNIQUE (school_id, nama)
 );
 
--- 4. Tabel Siswa (NIS unik per sekolah)
+-- 5. Tabel Siswa (NIS unik per sekolah)
 CREATE TABLE IF NOT EXISTS public.students (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   school_id UUID NOT NULL REFERENCES public.schools(id) ON DELETE CASCADE,
@@ -63,7 +94,7 @@ CREATE TABLE IF NOT EXISTS public.students (
   UNIQUE (school_id, nis)
 );
 
--- 5. Tabel Jadwal Mengajar Guru
+-- 6. Tabel Jadwal Mengajar Guru
 -- hari: 1 = Senin, 2 = Selasa, ..., 7 = Minggu (ISO weekday)
 CREATE TABLE IF NOT EXISTS public.schedules (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -81,7 +112,7 @@ CREATE TABLE IF NOT EXISTS public.schedules (
   CHECK (jam_selesai > jam_mulai)
 );
 
--- 6. Tabel Check-in Guru Masuk Kelas (unik per jadwal per tanggal)
+-- 7. Tabel Check-in Guru Masuk Kelas (unik per jadwal per tanggal)
 CREATE TABLE IF NOT EXISTS public.teacher_checkins (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   school_id UUID NOT NULL REFERENCES public.schools(id) ON DELETE CASCADE,
@@ -94,7 +125,7 @@ CREATE TABLE IF NOT EXISTS public.teacher_checkins (
   UNIQUE (schedule_id, tanggal)
 );
 
--- 7. Tabel Absensi Siswa Per Jam Pelajaran
+-- 8. Tabel Absensi Siswa Per Jam Pelajaran
 CREATE TABLE IF NOT EXISTS public.class_attendance (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   school_id UUID NOT NULL REFERENCES public.schools(id) ON DELETE CASCADE,
@@ -106,7 +137,7 @@ CREATE TABLE IF NOT EXISTS public.class_attendance (
   UNIQUE (checkin_id, student_id)
 );
 
--- 8. Tabel Absensi Gerbang Siswa (unik per siswa per tanggal)
+-- 9. Tabel Absensi Gerbang Siswa (unik per siswa per tanggal)
 CREATE TABLE IF NOT EXISTS public.gate_attendance (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   school_id UUID NOT NULL REFERENCES public.schools(id) ON DELETE CASCADE,
@@ -121,20 +152,54 @@ CREATE TABLE IF NOT EXISTS public.gate_attendance (
   UNIQUE (student_id, tanggal)
 );
 
--- 9. Tabel Log Pengiriman WhatsApp (Fonnte)
+-- 10. Tabel Log & Antrean Pengiriman WhatsApp (MANUAL wa.me & OTOMATIS Fonnte)
 CREATE TABLE IF NOT EXISTS public.wa_logs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   school_id UUID NOT NULL REFERENCES public.schools(id) ON DELETE CASCADE,
   gate_attendance_id UUID REFERENCES public.gate_attendance(id) ON DELETE SET NULL,
   student_id UUID NOT NULL REFERENCES public.students(id) ON DELETE CASCADE,
   tipe TEXT NOT NULL CHECK (tipe IN ('DATANG', 'TERLAMBAT', 'PULANG')),
+  mode TEXT NOT NULL DEFAULT 'MANUAL' CHECK (mode IN ('MANUAL', 'OTOMATIS')),
   target_wa TEXT NOT NULL,
   pesan TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('terkirim', 'gagal')),
+  status TEXT NOT NULL DEFAULT 'antrean' CHECK (status IN ('antrean', 'dibuka', 'terkirim ke Fonnte', 'gagal')),
   response_detail TEXT,
+  opened_at TIMESTAMPTZ,
+  opened_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL,
   sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Migrasi aman jika tabel wa_logs sudah dibuat di versi sebelumnya
+ALTER TABLE public.wa_logs
+  ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'MANUAL',
+  ADD COLUMN IF NOT EXISTS opened_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS opened_by UUID REFERENCES public.profiles(id) ON DELETE SET NULL;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'wa_logs_status_check'
+      AND conrelid = 'public.wa_logs'::regclass
+  ) THEN
+    ALTER TABLE public.wa_logs DROP CONSTRAINT wa_logs_status_check;
+  END IF;
+
+  ALTER TABLE public.wa_logs
+    ADD CONSTRAINT wa_logs_status_check
+    CHECK (status IN ('antrean', 'dibuka', 'terkirim ke Fonnte', 'gagal'));
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'wa_logs_mode_check'
+      AND conrelid = 'public.wa_logs'::regclass
+  ) THEN
+    ALTER TABLE public.wa_logs
+      ADD CONSTRAINT wa_logs_mode_check CHECK (mode IN ('MANUAL', 'OTOMATIS'));
+  END IF;
+END
+$$;
 
 -- ============================================================================
 -- INDEXES
@@ -165,6 +230,7 @@ CREATE INDEX IF NOT EXISTS idx_gate_attendance_school_tanggal ON public.gate_att
 CREATE INDEX IF NOT EXISTS idx_gate_attendance_student_tanggal ON public.gate_attendance(student_id, tanggal);
 
 CREATE INDEX IF NOT EXISTS idx_wa_logs_school_sent ON public.wa_logs(school_id, sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wa_logs_school_status ON public.wa_logs(school_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_wa_logs_gate_attendance_id ON public.wa_logs(gate_attendance_id);
 CREATE INDEX IF NOT EXISTS idx_wa_logs_student_id ON public.wa_logs(student_id);
 
@@ -184,6 +250,11 @@ $$;
 DROP TRIGGER IF EXISTS trg_schools_updated_at ON public.schools;
 CREATE TRIGGER trg_schools_updated_at
   BEFORE UPDATE ON public.schools
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_school_secrets_updated_at ON public.school_secrets;
+CREATE TRIGGER trg_school_secrets_updated_at
+  BEFORE UPDATE ON public.school_secrets
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 DROP TRIGGER IF EXISTS trg_profiles_updated_at ON public.profiles;
@@ -274,6 +345,7 @@ CREATE TRIGGER trg_protect_profile_columns
 -- AKTIFKAN ROW LEVEL SECURITY (RLS) DI SEMUA TABEL
 -- ============================================================================
 ALTER TABLE public.schools ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.school_secrets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.classes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.students ENABLE ROW LEVEL SECURITY;
@@ -286,6 +358,9 @@ ALTER TABLE public.wa_logs ENABLE ROW LEVEL SECURITY;
 -- ============================================================================
 -- KEBIJAKAN RLS (ROW LEVEL SECURITY POLICIES)
 -- ============================================================================
+
+-- CATATAN KHUSUS: public.school_secrets memiliki RLS aktif TANPA policy sama sekali
+-- untuk pengguna (authenticated/anon), sehingga hanya bisa diakses server (service_role).
 
 -- 1. SCHOOLS
 DROP POLICY IF EXISTS "schools_developer_all" ON public.schools;

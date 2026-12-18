@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2 } from 'lucide-react';
+import { DeveloperDashboard } from './components/DeveloperDashboard.tsx';
 import { ForcePasswordChangeView } from './components/ForcePasswordChangeView.tsx';
+import { GuruDashboard } from './components/GuruDashboard.tsx';
+import { KepsekDashboard } from './components/KepsekDashboard.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { SecretConfigError } from './components/SecretConfigError.tsx';
-import { StageOneWorkspace } from './components/StageOneWorkspace.tsx';
+import { WakasekDashboard } from './components/WakasekDashboard.tsx';
 import { getSupabaseClient } from './lib/supabaseClient.ts';
 import {
   ROLE_LABELS,
@@ -82,6 +85,12 @@ export default function App() {
     return getSupabaseClient(config.supabaseUrl, config.supabaseAnonKey);
   }, [config?.supabaseUrl, config?.supabaseAnonKey]);
 
+  const getAccessToken = useCallback(async () => {
+    if (!supabase) return null;
+    const { data } = await supabase.auth.getSession();
+    return data.session?.access_token || null;
+  }, [supabase]);
+
   const restoreSession = useCallback(async () => {
     if (!supabase || !config?.schemaReady || config.missingSecrets.length > 0) {
       setSessionLoading(false);
@@ -90,8 +99,7 @@ export default function App() {
 
     setSessionLoading(true);
     try {
-      const { data } = await supabase.auth.getSession();
-      const token = data.session?.access_token;
+      const token = await getAccessToken();
       if (!token) {
         setAuthData(null);
         return;
@@ -113,7 +121,7 @@ export default function App() {
     } finally {
       setSessionLoading(false);
     }
-  }, [supabase, config?.schemaReady, config?.missingSecrets.length]);
+  }, [supabase, config?.schemaReady, config?.missingSecrets.length, getAccessToken]);
 
   useEffect(() => {
     void restoreSession();
@@ -150,19 +158,6 @@ export default function App() {
     setAuthData(null);
     setNoticeMessage(null);
     navigate(previousRole === 'developer' ? '/developer' : '/', true);
-  }
-
-  function handleAttemptCrossRoleNavigation(targetPath: string) {
-    if (!authData) return;
-    const allowedPath = ROLE_ROUTES[authData.profile.role];
-    if (targetPath !== allowedPath) {
-      setNoticeMessage(
-        `Akses ditolak: Akun ${ROLE_LABELS[authData.profile.role]} tidak dapat membuka ${targetPath}.`
-      );
-      navigate(allowedPath, true);
-    } else {
-      setNoticeMessage(null);
-    }
   }
 
   if (configLoading) {
@@ -256,12 +251,49 @@ export default function App() {
     );
   }
 
+  if (authData.profile.role === 'developer') {
+    return (
+      <DeveloperDashboard
+        profile={authData.profile}
+        getAccessToken={getAccessToken}
+        noticeMessage={noticeMessage}
+        onLogout={() => void handleLogout()}
+      />
+    );
+  }
+
+  if (authData.profile.role === 'wakasek') {
+    return (
+      <WakasekDashboard
+        profile={authData.profile}
+        school={authData.school}
+        getAccessToken={getAccessToken}
+        noticeMessage={noticeMessage}
+        onRefreshSession={restoreSession}
+        onLogout={() => void handleLogout()}
+      />
+    );
+  }
+
+  if (authData.profile.role === 'guru') {
+    return (
+      <GuruDashboard
+        profile={authData.profile}
+        school={authData.school}
+        getAccessToken={getAccessToken}
+        noticeMessage={noticeMessage}
+        onLogout={() => void handleLogout()}
+      />
+    );
+  }
+
   return (
-    <StageOneWorkspace
+    <KepsekDashboard
       profile={authData.profile}
       school={authData.school}
+      supabase={supabase}
+      getAccessToken={getAccessToken}
       noticeMessage={noticeMessage}
-      onAttemptCrossRoleNavigation={handleAttemptCrossRoleNavigation}
       onLogout={() => void handleLogout()}
     />
   );

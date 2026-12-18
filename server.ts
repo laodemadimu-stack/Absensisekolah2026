@@ -3,20 +3,21 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { nipToInternalEmail } from './src/types/app.ts';
+import {
+  extractAuthenticatedUser,
+  getMissingSecrets,
+  getSupabaseAdmin,
+} from './src/server/supabaseAdmin.ts';
+import { developerRouter } from './src/server/developerRoutes.ts';
+import { guruRouter } from './src/server/guruRoutes.ts';
+import { kepsekRouter } from './src/server/kepsekRoutes.ts';
+import { waRouter } from './src/server/waRoutes.ts';
+import { wakasekRouter } from './src/server/wakasekRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-const REQUIRED_SECRETS = [
-  'SUPABASE_URL',
-  'SUPABASE_ANON_KEY',
-  'SUPABASE_SERVICE_ROLE_KEY',
-  'FONNTE_TOKEN',
-  'DEVELOPER_NIP',
-  'DEVELOPER_PASSWORD',
-] as const;
 
 interface BootstrapStatus {
   schemaReady: boolean;
@@ -29,27 +30,6 @@ let bootstrapStatus: BootstrapStatus = {
   schemaMessage: null,
   developerReady: false,
 };
-
-function getMissingSecrets(): string[] {
-  return REQUIRED_SECRETS.filter((name) => {
-    const val = process.env[name];
-    return !val || val.trim().length === 0;
-  });
-}
-
-function getSupabaseAdmin(): SupabaseClient | null {
-  const url = process.env.SUPABASE_URL?.trim();
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  if (!url || !serviceKey) {
-    return null;
-  }
-  return createClient(url, serviceKey, {
-    auth: {
-      autoRefreshToken: false,
-      persistSession: false,
-    },
-  });
-}
 
 async function findAuthUserByEmail(
   supabaseAdmin: SupabaseClient,
@@ -98,7 +78,6 @@ async function bootstrapDeveloperAccount(): Promise<BootstrapStatus> {
   }
 
   try {
-    // Cek apakah skema tabel sudah dijalankan di Supabase
     const { error: schemaCheckError } = await supabaseAdmin
       .from('profiles')
       .select('id')
@@ -117,6 +96,25 @@ async function bootstrapDeveloperAccount(): Promise<BootstrapStatus> {
         schemaMessage: isMissingTable
           ? 'Tabel database Supabase belum dibuat. Jalankan isi file supabase/schema.sql di Supabase SQL Editor terlebih dahulu.'
           : `Gagal memeriksa tabel profiles di Supabase: ${msg}`,
+        developerReady: false,
+      };
+      return bootstrapStatus;
+    }
+
+    // Pastikan tabel school_secrets juga tersedia
+    const { error: secretTableErr } = await supabaseAdmin
+      .from('school_secrets')
+      .select('school_id')
+      .limit(1);
+
+    if (secretTableErr) {
+      const msg = secretTableErr.message || '';
+      bootstrapStatus = {
+        schemaReady: false,
+        schemaMessage:
+          msg.includes('does not exist') || msg.includes('Could not find the table')
+            ? 'Tabel school_secrets belum dibuat. Jalankan versi terbaru supabase/schema.sql di Supabase SQL Editor.'
+            : `Gagal memeriksa tabel school_secrets: ${msg}`,
         developerReady: false,
       };
       return bootstrapStatus;
@@ -141,7 +139,6 @@ async function bootstrapDeveloperAccount(): Promise<BootstrapStatus> {
       return bootstrapStatus;
     }
 
-    // Cek apakah profil dengan DEVELOPER_NIP sudah ada
     const { data: existingProfile, error: profileReadError } = await supabaseAdmin
       .from('profiles')
       .select('id, role')
@@ -243,51 +240,10 @@ async function bootstrapDeveloperAccount(): Promise<BootstrapStatus> {
   }
 }
 
-type AuthExtractResult =
-  | { ok: true; supabaseAdmin: SupabaseClient; user: { id: string } }
-  | { ok: false; status: number; error: string };
-
-async function extractAuthenticatedUser(
-  req: express.Request
-): Promise<AuthExtractResult> {
-  const supabaseAdmin = getSupabaseAdmin();
-  if (!supabaseAdmin) {
-    return {
-      ok: false,
-      error: 'Konfigurasi Supabase server belum lengkap.',
-      status: 500,
-    };
-  }
-
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ')
-    ? authHeader.slice('Bearer '.length).trim()
-    : '';
-
-  if (!token) {
-    return {
-      ok: false,
-      error: 'Sesi login tidak ditemukan. Silakan masuk kembali.',
-      status: 401,
-    };
-  }
-
-  const { data: userData, error: userError } = await supabaseAdmin.auth.getUser(token);
-  if (userError || !userData.user) {
-    return {
-      ok: false,
-      error: 'Sesi login tidak valid atau telah kedaluwarsa.',
-      status: 401,
-    };
-  }
-
-  return { ok: true, supabaseAdmin, user: { id: userData.user.id } };
-}
-
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
   await bootstrapDeveloperAccount();
 
@@ -304,7 +260,6 @@ async function startServer() {
     });
   });
 
-  // Endpoint untuk menguji ulang koneksi & bootstrap developer setelah schema.sql dijalankan
   app.post('/api/public-config/recheck', async (_req, res) => {
     const status = await bootstrapDeveloperAccount();
     const missingSecrets = getMissingSecrets();
@@ -326,11 +281,11 @@ async function startServer() {
       return;
     }
 
-    const { supabaseAdmin, user } = auth;
+    const { supabaseAdmin, userId } = auth;
     const { data: profile, error: profileError } = await supabaseAdmin
       .from('profiles')
       .select('id, school_id, nip, nama, role, mapel, aktif, wajib_ganti_sandi, created_at')
-      .eq('id', user.id)
+      .eq('id', userId)
       .maybeSingle();
 
     if (profileError) {
@@ -356,7 +311,9 @@ async function startServer() {
     if (profile.school_id) {
       const { data: schoolData, error: schoolError } = await supabaseAdmin
         .from('schools')
-        .select('id, nama, npsn, alamat, zona_waktu, batas_jam_terlambat, jam_pulang, aktif, created_at')
+        .select(
+          'id, nama, npsn, alamat, zona_waktu, batas_jam_terlambat, jam_pulang, wa_mode, wa_notif_datang, wa_notif_terlambat, wa_notif_pulang, aktif, created_at'
+        )
         .eq('id', profile.school_id)
         .maybeSingle();
 
@@ -385,11 +342,11 @@ async function startServer() {
       return;
     }
 
-    const { supabaseAdmin, user } = auth;
+    const { supabaseAdmin, userId } = auth;
     const { error } = await supabaseAdmin
       .from('profiles')
       .update({ wajib_ganti_sandi: false })
-      .eq('id', user.id);
+      .eq('id', userId);
 
     if (error) {
       res.status(500).json({ error: `Gagal memperbarui status sandi: ${error.message}` });
@@ -399,7 +356,13 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Fallback untuk endpoint API yang belum ada
+  // Router API Developer, Wakasek, Guru, Kepala Sekolah & Pengaturan/Antrean WA
+  app.use('/api/developer', developerRouter);
+  app.use('/api/wakasek', wakasekRouter);
+  app.use('/api/guru', guruRouter);
+  app.use('/api/kepsek', kepsekRouter);
+  app.use('/api', waRouter);
+
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
   });
